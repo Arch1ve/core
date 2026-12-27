@@ -8,6 +8,19 @@ use arti_client::{Error, TorClient, config::TorClientConfigBuilder, status::Boot
 use futures::StreamExt;
 use tor_rtcompat::tokio::TokioRustlsRuntime;
 
+/// Either an internal Arti Tor client or an external system Tor SOCKS5 proxy
+/// (used on Whonix / Tails to avoid Tor-over-Tor).
+#[derive(Clone)]
+pub enum TorClientOrProxy {
+    Arti(Arc<TorClient<TokioRustlsRuntime>>),
+    ExternalSocks5(std::net::SocketAddr),
+}
+
+impl From<Arc<TorClient<TokioRustlsRuntime>>> for TorClientOrProxy {
+    fn from(client: Arc<TorClient<TokioRustlsRuntime>>) -> Self {
+        Self::Arti(client)
+    }
+}
 static TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 static TOR_RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 

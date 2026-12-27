@@ -1,10 +1,10 @@
 use crate::asb::LatestRate;
+use crate::common::tor::TorClientOrProxy;
 use crate::network::rendezvous::XmrBtcNamespace;
 use crate::network::swap_setup::verification::LockInputVerifier;
 use crate::seed::Seed;
 use crate::{asb, cli};
 use anyhow::Result;
-use arti_client::TorClient;
 use libp2p::Transport as _;
 use libp2p::connection_limits::ConnectionLimits;
 use libp2p::core::muxing::StreamMuxerBox;
@@ -22,7 +22,6 @@ use swap_p2p::libp2p_ext::MultiAddrExt;
 use swap_p2p::protocols::metered::RequestResponseMetrics;
 use swap_p2p::protocols::tor_dial_filter::TorDialFilter;
 use tor_hsservice::RunningOnionService;
-use tor_rtcompat::tokio::TokioRustlsRuntime;
 
 // We keep connections open for 2 minutes
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60 * 2);
@@ -38,7 +37,7 @@ pub fn asb<LR>(
     lock_input_verifier: LockInputVerifier,
     namespace: XmrBtcNamespace,
     rendezvous_addrs: &[Multiaddr],
-    maybe_tor_client: Option<Arc<TorClient<TokioRustlsRuntime>>>,
+    maybe_tor_client: Option<TorClientOrProxy>,
     register_hidden_service: bool,
     num_intro_points: u8,
     max_concurrent_rend_requests: usize,
@@ -138,7 +137,7 @@ where
 
 pub async fn cli<T, B>(
     identity: identity::Keypair,
-    maybe_tor_client: Option<Arc<TorClient<TokioRustlsRuntime>>>,
+    maybe_tor_client: Option<TorClientOrProxy>,
     allow_onion_dials: bool,
     build_behaviour: B,
 ) -> Result<(Swarm<TorDialFilter<T>>, Option<DialPriorityTracker>)>
@@ -149,7 +148,8 @@ where
     // The transport can dial onion addresses only with a Tor client.
     let tor_enabled = maybe_tor_client.is_some();
 
-    let (transport, tor_priority_tracker) = cli::transport::new(&identity, maybe_tor_client, allow_onion_dials)?;
+    let (transport, tor_priority_tracker) =
+        cli::transport::new(&identity, maybe_tor_client, allow_onion_dials)?;
 
     let swarm = SwarmBuilder::with_existing_identity(identity)
         .with_tokio()

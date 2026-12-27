@@ -11,6 +11,7 @@ description = "Tor transport for libp2p."
 [dependencies]
 anyhow = { workspace = true }
 futures = { workspace = true }
+swap-tor = { path = "../swap-tor" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 

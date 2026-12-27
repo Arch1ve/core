@@ -4,7 +4,7 @@ mod wallet_setup;
 
 use crate::cli::api::tauri_bindings::ContextStatus;
 use crate::cli::command::{Bitcoin, Monero};
-use crate::common::tor::{bootstrap_tor_client, create_tor_client};
+use crate::common::tor::{TorClientOrProxy, bootstrap_tor_client, create_tor_client};
 use crate::common::tracing_util::{Format, GeneralLogRetention};
 use crate::database::{AccessMode, open_db};
 use crate::network::rendezvous::XmrBtcNamespace;
@@ -15,7 +15,6 @@ use crate::protocol::bob::apollo::{
 use crate::seed::Seed;
 use crate::{common, monero};
 use anyhow::{Context as AnyContext, Error, Result, bail};
-use arti_client::TorClient;
 use futures::future::try_join_all;
 use libp2p::{Multiaddr, PeerId};
 use std::fmt;
@@ -28,7 +27,6 @@ use tauri_bindings::{MoneroNodeConfig, TauriBackgroundProgress, TauriEmitter, Ta
 use tokio::sync::{Mutex as TokioMutex, RwLock, broadcast, broadcast::Sender};
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
-use tor_rtcompat::tokio::TokioRustlsRuntime;
 use uuid::Uuid;
 
 use super::watcher::Watcher;
@@ -266,7 +264,7 @@ mod context {
         pub tauri_handle: Option<TauriHandle>,
         pub(super) bitcoin_wallet: Arc<RwLock<Option<Arc<bitcoin_wallet::Wallet>>>>,
         pub monero_manager: Arc<RwLock<Option<Arc<monero::Wallets>>>>,
-        pub(super) tor_client: Arc<RwLock<Option<Arc<TorClient<TokioRustlsRuntime>>>>>,
+        pub(super) tor_client: Arc<RwLock<Option<TorClientOrProxy>>>,
         #[allow(dead_code)]
         pub(super) monero_rpc_pool_handle: Arc<RwLock<Option<Arc<monero_rpc_pool::PoolHandle>>>>,
         pub(super) event_loop_state: Arc<RwLock<Option<EventLoopState>>>,
@@ -346,7 +344,7 @@ mod context {
         }
 
         /// Get the Tor client, returning an error if not initialized
-        pub async fn try_get_tor_client(&self) -> Result<Arc<TorClient<TokioRustlsRuntime>>> {
+        pub async fn try_get_tor_client(&self) -> Result<TorClientOrProxy> {
             self.tor_client
                 .read()
                 .await
@@ -639,43 +637,58 @@ mod builder {
             let future_unbootstrapped_tor_client_rpc_pool = {
                 let tauri_handle = self.tauri_handle.clone();
                 async move {
-                    let unbootstrapped_tor_client = if self.tor {
+                    let system_tor_proxy = swap_tor::detect_system_tor_proxy();
+                    let unbootstrapped_tor_client: Option<TorClientOrProxy> = if let Some(proxy) =
+                        system_tor_proxy
+                    {
+                        tracing::info!(
+                            env = %proxy.env,
+                            proxy = %proxy.addr(),
+                            "Detected system Tor environment; using external SOCKS5 proxy instead of internal Arti client"
+                        );
+                        Some(TorClientOrProxy::ExternalSocks5(proxy.addr()))
+                    } else if self.tor {
                         match create_tor_client(&base_data_dir, self.enable_tor_pow).await.inspect_err(|err| {
-                            tracing::warn!(%err, "Failed to create Tor client. We will continue without Tor");
-                        }) {
-                            Ok(client) => Some(client),
-                            Err(_) => None,
-                        }
+                                tracing::warn!(%err, "Failed to create Tor client. We will continue without Tor");
+                            }) {
+                                Ok(client) => Some(TorClientOrProxy::Arti(client)),
+                                Err(_) => None,
+                            }
                     } else {
                         tracing::warn!("Internal Tor client not enabled, skipping initialization");
                         None
                     };
 
-                    // Start Monero RPC pool server
-                    let (server_info, status_receiver, pool_handle) =
-                        monero_rpc_pool::start_server_with_random_port(
-                            monero_rpc_pool::config::Config::new_random_port_with_tor_client(
-                                base_data_dir.join("monero-rpc-pool"),
-                                if self.enable_monero_tor {
-                                    unbootstrapped_tor_client.clone()
-                                } else {
-                                    None
-                                },
-                                match self.is_testnet {
-                                    true => monero::Network::Stagenet,
-                                    false => monero::Network::Mainnet,
-                                },
-                            ),
-                        )
-                        .await?;
+                    let arti_client_for_monero = match &unbootstrapped_tor_client {
+                        Some(TorClientOrProxy::Arti(client)) if self.enable_monero_tor => {
+                            Some(client.clone())
+                        }
+                        _ => None,
+                    };
 
-                    // Bootstrap Tor client in background
+                    // Start Monero RPC pool server
+                    let rpc_pool_config =
+                        monero_rpc_pool::config::Config::new_random_port_with_tor_client(
+                            base_data_dir.join("monero-rpc-pool"),
+                            arti_client_for_monero,
+                            match self.is_testnet {
+                                true => monero::Network::Stagenet,
+                                false => monero::Network::Mainnet,
+                            },
+                        )
+                        .with_socks5_proxy(system_tor_proxy.map(|p| p.addr()));
+                    let (server_info, status_receiver, pool_handle) =
+                        monero_rpc_pool::start_server_with_random_port(rpc_pool_config).await?;
+
+                    // Bootstrap internal Arti Tor client in background (no-op for system SOCKS5 proxy)
                     let bootstrap_tor_client_task = AbortOnDropHandle::new(tokio::spawn({
                         let unbootstrapped_tor_client = unbootstrapped_tor_client.clone();
                         let tauri_handle = tauri_handle.clone();
 
                         async move {
-                            if let Some(tor_client) = unbootstrapped_tor_client {
+                            if let Some(TorClientOrProxy::Arti(tor_client)) =
+                                unbootstrapped_tor_client
+                            {
                                 bootstrap_tor_client(tor_client.clone(), tauri_handle.clone())
                                     .await
                                     .inspect_err(|err| {

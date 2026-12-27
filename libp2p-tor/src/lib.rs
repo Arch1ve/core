@@ -60,6 +60,7 @@ use libp2p::{
     Multiaddr, Transport, TransportError,
     core::transport::{Boxed, DialOpts, ListenerId, TransportEvent},
 };
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -89,7 +90,7 @@ mod address;
 mod dial_limiter;
 mod provider;
 
-use address::{dangerous_extract, is_onion_address, safe_extract};
+use address::{dangerous_extract, extract_host_and_port, is_onion_address, safe_extract};
 pub use dial_limiter::{
     DialLimiter, DialLimiterError, DialPermit, DialPriority, DialPriorityConfig,
     DialPriorityTracker,
@@ -134,11 +135,17 @@ pub enum AddressConversion {
     IpAndDns,
 }
 
+#[derive(Clone)]
+enum TorBackend {
+    Arti(Arc<TorClient<TokioRustlsRuntime>>),
+    ExternalSocks5(SocketAddr),
+}
+
 pub struct TorTransport {
     pub conversion_mode: AddressConversion,
 
-    /// The Tor client.
-    client: Arc<TorClient<TokioRustlsRuntime>>,
+    /// The Tor backend (internal Arti client or external system SOCKS5 proxy).
+    backend: TorBackend,
 
     /// Onion services we are listening on.
     #[cfg(feature = "listen-onion-service")]
@@ -177,7 +184,9 @@ impl TorTransport {
     pub async fn unbootstrapped() -> Result<Self, TorError> {
         let builder = Self::builder();
         let ret = Self::from_builder(&builder, AddressConversion::DnsOnly)?;
-        let bootstrap_client = ret.client.clone();
+        let TorBackend::Arti(bootstrap_client) = ret.backend.clone() else {
+            return Ok(ret);
+        };
         tokio::spawn(async move {
             if let Err(e) = bootstrap_client.bootstrap().await {
                 tracing::error!("Tor bootstrap failed: {}", e);
@@ -206,7 +215,21 @@ impl TorTransport {
     ) -> Self {
         Self {
             conversion_mode,
-            client,
+            backend: TorBackend::Arti(client),
+            #[cfg(feature = "listen-onion-service")]
+            listeners: HashMap::new(),
+            #[cfg(feature = "listen-onion-service")]
+            services: Vec::new(),
+        }
+    }
+
+    /// Builds a `TorTransport` backed by an external system Tor SOCKS5 proxy
+    /// (e.g. on Whonix or Tails). Onion service listening is disabled in this mode.
+    #[must_use]
+    pub fn from_socks5_proxy(proxy_addr: SocketAddr, conversion_mode: AddressConversion) -> Self {
+        Self {
+            conversion_mode,
+            backend: TorBackend::ExternalSocks5(proxy_addr),
             #[cfg(feature = "listen-onion-service")]
             listeners: HashMap::new(),
             #[cfg(feature = "listen-onion-service")]
@@ -219,7 +242,10 @@ impl TorTransport {
     /// # Errors
     /// Could return error emitted during bootstrap by Arti.
     pub async fn bootstrap(&self) -> Result<(), TorError> {
-        self.client.bootstrap().await
+        match &self.backend {
+            TorBackend::Arti(client) => client.bootstrap().await,
+            TorBackend::ExternalSocks5(_) => Ok(()),
+        }
     }
 
     /// Set the address conversion mode
@@ -291,8 +317,10 @@ impl TorTransport {
         port: u16,
         max_concurrent_rend_requests: usize,
     ) -> anyhow::Result<(Multiaddr, Arc<RunningOnionService>)> {
-        let (service, request_stream) = self
-            .client
+        let TorBackend::Arti(client) = &self.backend else {
+            anyhow::bail!("Onion services are disabled when using an external system Tor proxy");
+        };
+        let (service, request_stream) = client
             .launch_onion_service(svc_cfg)?
             .ok_or_else(|| anyhow::anyhow!("Onion service is disabled in config"))?;
 
@@ -313,13 +341,15 @@ impl TorTransport {
     ) -> anyhow::Result<(Multiaddr, Arc<RunningOnionService>)> {
         // Try launching with the stored key first (works on restarts).
         // If no key is stored yet, insert it and launch.
+        let TorBackend::Arti(client) = &self.backend else {
+            anyhow::bail!("Onion services are disabled when using an external system Tor proxy");
+        };
         let (service, request_stream): (_, Pin<Box<dyn Stream<Item = _> + Send>>) =
-            match self.client.launch_onion_service(svc_cfg.clone()) {
+            match client.launch_onion_service(svc_cfg.clone()) {
                 Ok(Some((svc, stream))) => (svc, Box::pin(stream)),
                 Ok(None) => anyhow::bail!("Onion service is disabled in config"),
                 Err(_) => {
-                    let (svc, stream) = self
-                        .client
+                    let (svc, stream) = client
                         .launch_onion_service_with_hsid(svc_cfg, id_keypair)?
                         .ok_or_else(|| anyhow::anyhow!("Onion service is disabled in config"))?;
                     (svc, Box::pin(stream))
@@ -334,6 +364,8 @@ impl TorTransport {
 pub enum TorTransportError {
     #[error(transparent)]
     Client(#[from] TorError),
+    #[error("External SOCKS5 proxy error: {0}")]
+    Socks5(#[from] std::io::Error),
     #[cfg(feature = "listen-onion-service")]
     #[error(transparent)]
     Service(#[from] tor_hsservice::ClientError),
@@ -453,22 +485,44 @@ impl Transport for TorTransport {
         addr: Multiaddr,
         _opts: DialOpts,
     ) -> Result<Self::Dial, TransportError<Self::Error>> {
-        let maybe_tor_addr = match self.conversion_mode {
-            AddressConversion::DnsOnly => safe_extract(&addr),
-            AddressConversion::IpAndDns => dangerous_extract(&addr),
-        };
+        match &self.backend {
+            TorBackend::Arti(client) => {
+                let maybe_tor_addr = match self.conversion_mode {
+                    AddressConversion::DnsOnly => safe_extract(&addr),
+                    AddressConversion::IpAndDns => dangerous_extract(&addr),
+                };
 
-        let tor_address =
-            maybe_tor_addr.ok_or(TransportError::MultiaddrNotSupported(addr.clone()))?;
-        let onion_client = self.client.clone();
+                let tor_address =
+                    maybe_tor_addr.ok_or(TransportError::MultiaddrNotSupported(addr.clone()))?;
+                let onion_client = Arc::clone(client);
 
-        Ok(Box::pin(async move {
-            let stream = onion_client.connect(tor_address).await?;
+                Ok(Box::pin(async move {
+                    let stream = onion_client.connect(tor_address).await?;
 
-            tracing::debug!(%addr, "Established connection to peer through Tor");
+                    tracing::debug!(%addr, "Established connection to peer through Arti");
 
-            Ok(TokioTorStream::from(stream))
-        }))
+                    Ok(TokioTorStream::from(stream))
+                }))
+            }
+            TorBackend::ExternalSocks5(proxy_addr) => {
+                let allow_ip = matches!(self.conversion_mode, AddressConversion::IpAndDns);
+                let (host, port) = extract_host_and_port(&addr, allow_ip)
+                    .ok_or(TransportError::MultiaddrNotSupported(addr.clone()))?;
+                let proxy_addr = *proxy_addr;
+
+                Ok(Box::pin(async move {
+                    let stream = swap_tor::socks5_connect(proxy_addr, &host, port).await?;
+
+                    tracing::debug!(
+                        %addr,
+                        %proxy_addr,
+                        "Established connection to peer through external Tor SOCKS5 proxy"
+                    );
+
+                    Ok(TokioTorStream::from(stream))
+                }))
+            }
+        }
     }
 
     #[cfg(not(feature = "listen-onion-service"))]
@@ -636,5 +690,65 @@ impl<O: Send + 'static> Transport for DialLimiterTransport<O> {
         cx: &mut Context<'_>,
     ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
         Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
+#[cfg(test)]
+mod socks5_tests {
+    use super::*;
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn external_socks5_transport_dials_dns_multiaddr() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            sock.read_exact(&mut greet).await.unwrap();
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr, [0x05, 0x01, 0x00, 0x03]);
+            let mut len = [0u8; 1];
+            sock.read_exact(&mut len).await.unwrap();
+            let mut host = vec![0u8; len[0] as usize];
+            sock.read_exact(&mut host).await.unwrap();
+            let mut port = [0u8; 2];
+            sock.read_exact(&mut port).await.unwrap();
+            assert_eq!(String::from_utf8(host).unwrap(), "maker.onion");
+            assert_eq!(u16::from_be_bytes(port), 9939);
+
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut msg = [0u8; 2];
+            sock.read_exact(&mut msg).await.unwrap();
+            assert_eq!(&msg, b"hi");
+            sock.write_all(b"ok").await.unwrap();
+        });
+
+        let mut transport = TorTransport::from_socks5_proxy(proxy_addr, AddressConversion::DnsOnly);
+        let addr: Multiaddr = "/dns4/maker.onion/tcp/9939".parse().unwrap();
+        let mut stream = transport
+            .dial(
+                addr,
+                DialOpts {
+                    role: libp2p::core::Endpoint::Dialer,
+                    port_use: libp2p::core::transport::PortUse::Reuse,
+                },
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        stream.write_all(b"hi").await.unwrap();
+        let mut resp = [0u8; 2];
+        stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"ok");
+        server.await.unwrap();
     }
 }

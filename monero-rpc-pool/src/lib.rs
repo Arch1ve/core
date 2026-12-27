@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -31,6 +32,7 @@ use proxy::{proxy_handler, stats_handler};
 pub struct AppState {
     pub node_pool: Arc<NodePool>,
     pub tor_client: Option<TorClientArc>,
+    pub socks5_proxy: Option<SocketAddr>,
     pub connection_pool: crate::connection_pool::ConnectionPool,
 }
 
@@ -109,6 +111,7 @@ pub async fn create_app_with_receiver(
     let app_state = AppState {
         node_pool,
         tor_client: config.tor_client,
+        socks5_proxy: config.socks5_proxy,
         connection_pool: crate::connection_pool::ConnectionPool::new(),
     };
 

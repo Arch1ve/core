@@ -1,10 +1,9 @@
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::tor::TorClientOrProxy;
 use crate::network::transport::{AUTH_AND_MULTIPLEX_TIMEOUT, authenticate_and_multiplex};
 use anyhow::{Context, Result};
-use arti_client::TorClient;
 use libp2p::core::muxing::StreamMuxerBox;
 use libp2p::core::transport::timeout::TransportTimeout;
 use libp2p::core::transport::{Boxed, OptionalTransport};
@@ -14,7 +13,6 @@ use libp2p_tor::{
     AddressConversion, DialLimiter, DialLimiterTransport, DialPriorityConfig, DialPriorityTracker,
     TorTransport,
 };
-use tor_rtcompat::tokio::TokioRustlsRuntime;
 
 // Higher priority gets more concurrency and tighter spacing; low priority gets
 // the smallest budget.
@@ -70,7 +68,7 @@ fn new_dns_transport(
 ///   TCP transport.
 pub fn new(
     identity: &identity::Keypair,
-    maybe_tor_client: Option<Arc<TorClient<TokioRustlsRuntime>>>,
+    maybe_tor_client: Option<TorClientOrProxy>,
     allow_onion_dials: bool,
 ) -> Result<(Boxed<(PeerId, StreamMuxerBox)>, Option<DialPriorityTracker>)> {
     let maybe_tor_priority_tracker = maybe_tor_client
@@ -84,10 +82,13 @@ pub fn new(
     let ws_inner_tcp_dns = new_dns_transport(ws_inner_tcp)
         .context("Failed to create DNS transport for websocket transport")?;
     let ws_inner_tor: OptionalTransport<TorTransport> = match &maybe_tor_client {
-        Some(client) => OptionalTransport::some(TorTransport::from_client(
-            Arc::clone(client),
+        Some(TorClientOrProxy::Arti(client)) => OptionalTransport::some(TorTransport::from_client(
+            std::sync::Arc::clone(client),
             AddressConversion::IpAndDns,
         )),
+        Some(TorClientOrProxy::ExternalSocks5(proxy_addr)) => OptionalTransport::some(
+            TorTransport::from_socks5_proxy(*proxy_addr, AddressConversion::IpAndDns),
+        ),
         None => OptionalTransport::none(),
     };
     let ws_inner = ws_inner_tor.or_transport(ws_inner_tcp_dns);
@@ -98,10 +99,13 @@ pub fn new(
     let tcp_with_dns =
         new_dns_transport(tcp).context("Failed to create DNS transport for TCP transport")?;
     let maybe_tor_transport: OptionalTransport<TorTransport> = match maybe_tor_client {
-        Some(client) => OptionalTransport::some(TorTransport::from_client(
+        Some(TorClientOrProxy::Arti(client)) => OptionalTransport::some(TorTransport::from_client(
             client,
             AddressConversion::IpAndDns,
         )),
+        Some(TorClientOrProxy::ExternalSocks5(proxy_addr)) => OptionalTransport::some(
+            TorTransport::from_socks5_proxy(proxy_addr, AddressConversion::IpAndDns),
+        ),
         None => OptionalTransport::none(),
     };
     let plain_transport = maybe_tor_transport.or_transport(tcp_with_dns);

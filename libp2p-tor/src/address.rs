@@ -100,6 +100,31 @@ fn try_to_socket_addr(maybe_ip: &Protocol, maybe_port: &Protocol) -> Option<Sock
     }
 }
 
+/// Extract an owned `(host, port)` pair from a [`Multiaddr`] for external SOCKS5
+/// dialing (handles `/onion3`, `/dns*`, and optionally `/ip4`/`/ip6` + `/tcp`).
+pub(super) fn extract_host_and_port(
+    multiaddr: &Multiaddr,
+    allow_ip: bool,
+) -> Option<(String, u16)> {
+    let mut protocols = multiaddr.into_iter();
+    let first = protocols.next()?;
+    let second = protocols.next();
+    match (first, second) {
+        (
+            Protocol::Dns(domain) | Protocol::Dns4(domain) | Protocol::Dns6(domain),
+            Some(Protocol::Tcp(port)),
+        ) => Some((domain.into_owned(), port)),
+        (Protocol::Onion3(onion), _) => {
+            let hash = data_encoding::BASE32
+                .encode(onion.hash())
+                .to_ascii_lowercase();
+            Some((format!("{hash}.onion"), onion.port()))
+        }
+        (Protocol::Ip4(ip), Some(Protocol::Tcp(port))) if allow_ip => Some((ip.to_string(), port)),
+        (Protocol::Ip6(ip), Some(Protocol::Tcp(port))) if allow_ip => Some((ip.to_string(), port)),
+        _ => None,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

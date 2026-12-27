@@ -1086,6 +1086,7 @@ dependencies = [
  "swap-env",
  "swap-proptest",
  "swap-serde",
+ "swap-tor",
  "testcontainers",
  "thiserror 1.0.69",
  "tokio",
@@ -5908,6 +5909,7 @@ dependencies = [
  "futures",
  "libp2p",
  "safelog",
+ "swap-tor",
  "thiserror 1.0.69",
  "tokio",
  "tokio-test",
@@ -6534,6 +6536,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "swap-serde",
+ "swap-tor",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.4",
@@ -10771,6 +10774,7 @@ dependencies = [
  "swap-p2p",
  "swap-proptest",
  "swap-serde",
+ "swap-tor",
  "tauri",
  "tempfile",
  "testcontainers",
@@ -10822,6 +10826,7 @@ dependencies = [
  "swap-feed",
  "swap-machine",
  "swap-serde",
+ "swap-tor",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -11083,6 +11088,14 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "url",
+]
+
+[[package]]
+name = "swap-tor"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -13677,6 +13690,7 @@ dependencies = [
  "serde_json",
  "swap",
  "swap-p2p",
+ "swap-tor",
  "tauri",
  "tauri-build",
  "tauri-plugin-cli",

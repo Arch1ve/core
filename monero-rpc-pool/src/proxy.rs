@@ -149,13 +149,15 @@ async fn proxy_to_multiple_nodes(
 
     // Sort nodes to prioritize those with available connections
     // Check if we're using Tor for this request
-    let use_tor = match &state.tor_client {
-        Some(tc)
-            if tc.bootstrap_status().ready_for_traffic() && !request.clearnet_whitelisted() =>
-        {
-            true
-        }
-        _ => false,
+    let use_tor = if state.socks5_proxy.is_some() {
+        // External system Tor proxy (Whonix/Tails): route all requests via SOCKS5
+        // so Tails firewall never blocks direct clearnet TCP.
+        true
+    } else {
+        matches!(
+            &state.tor_client,
+            Some(tc) if tc.bootstrap_status().ready_for_traffic() && !request.clearnet_whitelisted()
+        )
     };
 
     // Create a vector of (node, has_connection) pairs
@@ -214,7 +216,7 @@ async fn proxy_to_multiple_nodes(
                     "connection",
                     node = node_uri,
                     hedge_node = hedge_node_uri,
-                    tor = state.tor_client.is_some(),
+                    tor = state.tor_client.is_some() || state.socks5_proxy.is_some(),
                 ))
                 .await
             {
@@ -241,7 +243,7 @@ async fn proxy_to_multiple_nodes(
                 .instrument(info_span!(
                     "connection",
                     node = node_uri,
-                    tor = state.tor_client.is_some(),
+                    tor = state.tor_client.is_some() || state.socks5_proxy.is_some(),
                 ))
                 .await
             {
@@ -465,13 +467,15 @@ async fn proxy_to_single_node(
         tracing::trace!("Request is whitelisted, sending over clearnet");
     }
 
-    let use_tor = match &state.tor_client {
-        Some(tc)
-            if tc.bootstrap_status().ready_for_traffic() && !request.clearnet_whitelisted() =>
-        {
-            true
-        }
-        _ => false,
+    let use_tor = if state.socks5_proxy.is_some() {
+        // External system Tor proxy (Whonix/Tails): route all requests via SOCKS5
+        // so Tails firewall never blocks direct clearnet TCP.
+        true
+    } else {
+        matches!(
+            &state.tor_client,
+            Some(tc) if tc.bootstrap_status().ready_for_traffic() && !request.clearnet_whitelisted()
+        )
     };
 
     let key = (node.0.clone(), node.1.clone(), node.2, use_tor);
@@ -492,7 +496,13 @@ async fn proxy_to_single_node(
         let address = (node.1.as_str(), node.2);
 
         let maybe_tls_stream = timeout(TIMEOUT, async {
-            let no_tls_stream: Box<dyn HyperStream> = if use_tor {
+            let no_tls_stream: Box<dyn HyperStream> = if let Some(proxy_addr) = state.socks5_proxy {
+                let stream = swap_tor::socks5_connect(proxy_addr, address.0, address.1)
+                    .await
+                    .map_err(|e| SingleRequestError::ConnectionError(format!("{e:?}")))?;
+
+                Box::new(stream)
+            } else if use_tor {
                 let tor_client = state.tor_client.as_ref().ok_or_else(|| {
                     SingleRequestError::ConnectionError("Tor requested but client missing".into())
                 })?;
@@ -927,6 +937,7 @@ mod tests {
         let state = AppState {
             node_pool: Arc::new(node_pool),
             tor_client: None,
+            socks5_proxy: None,
             connection_pool: ConnectionPool::new(),
         };
         (dir, state)
@@ -955,6 +966,7 @@ mod tests {
         let state = AppState {
             node_pool: Arc::new(node_pool),
             tor_client: None,
+            socks5_proxy: None,
             connection_pool: ConnectionPool::new(),
         };
         (dir, db, state)

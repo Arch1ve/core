@@ -1,5 +1,5 @@
 use bdk_electrum::BdkElectrumClient;
-use bdk_electrum::electrum_client::{Client, ConfigBuilder, ElectrumApi, Error};
+use bdk_electrum::electrum_client::{Client, ConfigBuilder, ElectrumApi, Error, Socks5Config};
 use bitcoin::Transaction;
 use futures::stream::{FuturesUnordered, StreamExt};
 use once_cell::sync::OnceCell;
@@ -532,6 +532,8 @@ pub struct ElectrumBalancerConfig {
     /// ([`ElectrumBalancer::join_quorum`], [`ElectrumBalancer::broadcast_all`])
     /// wait for before returning early. Clamped to the number of nodes.
     pub min_parallel_responses: usize,
+    /// Optional SOCKS5 proxy address in `host:port` format (e.g. `127.0.0.1:9050`).
+    pub socks5: Option<String>,
 }
 
 impl Default for ElectrumBalancerConfig {
@@ -540,6 +542,7 @@ impl Default for ElectrumBalancerConfig {
             request_timeout: 15,
             min_retries: 5,
             min_parallel_responses: 2,
+            socks5: None,
         }
     }
 }
@@ -566,6 +569,7 @@ impl ElectrumClientFactory<BdkElectrumClient<Client>> for BdkElectrumClientFacto
             //
             // Setting it to 0 causes some bugs, see: https://github.com/bitcoindevkit/rust-electrum-client/issues/186
             .retry(1)
+            .socks5(config.socks5.as_deref().map(Socks5Config::new))
             .build();
 
         let client = Client::from_config(url, client_config).map_err(|e| {
@@ -955,6 +959,7 @@ mod tests {
             request_timeout: 5,
             min_retries: 0,
             min_parallel_responses: 2,
+            socks5: None,
         };
 
         let balancer = ElectrumBalancer::new_with_config_and_factory(urls, config, factory.clone())
@@ -1027,6 +1032,7 @@ mod tests {
             request_timeout: 5,
             min_retries: 1,
             min_parallel_responses: 2,
+            socks5: None,
         };
 
         let balancer = ElectrumBalancer::new_with_config_and_factory(urls, config, factory.clone())
@@ -1130,6 +1136,7 @@ mod tests {
             request_timeout: 15,
             min_retries: 7,
             min_parallel_responses: 3,
+            socks5: None,
         };
 
         let factory = Arc::new(MockElectrumClientFactory::new());
@@ -1281,6 +1288,7 @@ mod tests {
             request_timeout: 5,
             min_retries: 0,
             min_parallel_responses: 2,
+            socks5: None,
         };
 
         let balancer = ElectrumBalancer::new_with_config_and_factory(urls, config, factory.clone())
@@ -1320,6 +1328,7 @@ mod tests {
             request_timeout: 5,
             min_retries: 0,
             min_parallel_responses: 2,
+            socks5: None,
         };
 
         let balancer = ElectrumBalancer::new_with_config_and_factory(urls, config, factory.clone())
@@ -1359,6 +1368,7 @@ mod tests {
             request_timeout: 5,
             min_retries: 0,
             min_parallel_responses: 2,
+            socks5: None,
         };
 
         let balancer = ElectrumBalancer::new_with_config_and_factory(urls, config, factory.clone())

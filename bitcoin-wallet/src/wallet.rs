@@ -22,7 +22,7 @@ use bitcoin::transaction::{InputWeightPrediction, predict_weight};
 use bitcoin::{Address, Amount, Transaction, Txid, psbt::Psbt as PartiallySignedTransaction};
 use bitcoin::{Psbt, ScriptBuf, Weight};
 use derive_builder::Builder;
-use electrum_pool::ElectrumBalancer;
+use electrum_pool::{ElectrumBalancer, ElectrumBalancerConfig};
 use moka;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::*;
@@ -2208,7 +2208,15 @@ where
 impl Client {
     /// Create a new client with multiple electrum servers for load balancing.
     pub async fn new(electrum_rpc_urls: &[String], sync_interval: Duration) -> Result<Self> {
-        let balancer = ElectrumBalancer::new(electrum_rpc_urls.to_vec()).await?;
+        let socks5 = swap_tor::detect_system_tor_proxy().map(|p| p.electrum_socks5_addr());
+        let balancer = ElectrumBalancer::new_with_config(
+            electrum_rpc_urls.to_vec(),
+            ElectrumBalancerConfig {
+                socks5,
+                ..Default::default()
+            },
+        )
+        .await?;
         let initial_last_sync = Instant::now()
             .checked_sub(sync_interval)
             .ok_or(anyhow!("failed to set last sync time"))?;
@@ -3414,8 +3422,12 @@ mod mempool_client {
                 _ => bail!("mempool.space fee estimation unsupported for network"),
             };
 
-            let client = reqwest::Client::builder()
-                .timeout(HTTP_TIMEOUT)
+            let mut client_builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
+            if let Some(proxy) = swap_tor::detect_system_tor_proxy() {
+                client_builder =
+                    client_builder.proxy(reqwest::Proxy::all(proxy.reqwest_proxy_url())?);
+            }
+            let client = client_builder
                 .build()
                 .context("Failed to build mempool.space HTTP client")?;
 

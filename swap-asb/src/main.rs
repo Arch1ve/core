@@ -30,7 +30,7 @@ use swap::asb::{
     EventLoop, ExchangeRate, Finality, cancel, grant_mercy, punish, redeem, refund, safely_abort,
 };
 use swap::asb::{metrics, quote_http};
-use swap::common::tor::{bootstrap_tor_client, create_tor_client};
+use swap::common::tor::{TorClientOrProxy, bootstrap_tor_client, create_tor_client};
 use swap::common::tracing_util::{Format, GeneralLogRetention};
 use swap::common::{self, get_logs, warn_if_outdated};
 use swap::database::{AccessMode, open_db};
@@ -298,10 +298,25 @@ pub async fn main() -> Result<()> {
             .context("Invalid price feed configuration")?;
             let namespace = XmrBtcNamespace::from_is_testnet(testnet);
 
-            // Initialize and bootstrap Tor client
-            let tor_client = create_tor_client(&config.data.dir, true).await?;
-            bootstrap_tor_client(tor_client.clone(), None).await?;
-            let tor_client = tor_client.into();
+            // Use system Tor SOCKS5 proxy on Whonix/Tails to avoid Tor-over-Tor;
+            // otherwise initialize and bootstrap the internal Arti Tor client.
+            let (tor_client, register_hidden_service) = if let Some(proxy) =
+                swap_tor::detect_system_tor_proxy()
+            {
+                tracing::info!(
+                    env = %proxy.env,
+                    proxy = %proxy.addr(),
+                    "Detected system Tor environment; using external SOCKS5 proxy and disabling hidden service"
+                );
+                (Some(TorClientOrProxy::ExternalSocks5(proxy.addr())), false)
+            } else {
+                let tor_client = create_tor_client(&config.data.dir, true).await?;
+                bootstrap_tor_client(tor_client.clone(), None).await?;
+                (
+                    Some(TorClientOrProxy::Arti(tor_client)),
+                    config.tor.register_hidden_service,
+                )
+            };
 
             let mut metrics_registry = config
                 .network
@@ -319,7 +334,7 @@ pub async fn main() -> Result<()> {
                 namespace,
                 &config.network.rendezvous_point,
                 tor_client,
-                config.tor.register_hidden_service,
+                register_hidden_service,
                 config.tor.hidden_service_num_intro_points,
                 config.tor.max_concurrent_rend_requests,
                 config.tor.wormhole_enabled,

@@ -89,6 +89,24 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // On Whonix / Tails, route WebKitGTK network requests (price feeds, etc.)
+    // through the system Tor SOCKS5 proxy and disable DMABUF acceleration which
+    // can cause blank windows inside Whonix/Tails VMs.
+    #[cfg(target_os = "linux")]
+    if let Some(proxy) = swap_tor::detect_system_tor_proxy() {
+        if std::env::var_os("ALL_PROXY").is_none() {
+            // SAFETY: called at process startup before any threads are spawned.
+            unsafe {
+                std::env::set_var("ALL_PROXY", proxy.reqwest_proxy_url());
+            }
+        }
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            // SAFETY: called at process startup before any threads are spawned.
+            unsafe {
+                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            }
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(THREAD_STACK_SIZE)
